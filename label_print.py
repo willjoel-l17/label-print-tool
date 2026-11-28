@@ -20,6 +20,8 @@ import argparse
 import ctypes
 import glob
 import os
+import re
+import zipfile
 import shutil
 import subprocess
 import sys
@@ -80,6 +82,56 @@ def unique_path(path: Path) -> Path:
     raise RuntimeError(f"无法为 {path.name} 找到可用文件名")
 
 
+_SHEET_XML_RE = re.compile(r"xl/worksheets/sheet\d+\.xml$")
+_FIT_PAGE_SETUP = '<pageSetup fitToWidth="1" fitToHeight="1"/>'
+
+
+def _fit_sheet_to_page(src: Path) -> Path:
+    """未配置页面布局的表格：补上「缩放到一页」，返回转换用的临时副本。
+
+    实测：195×134mm 的标签表格若 sheetPr/pageSetup 全空，WPS 会按默认纸张
+    切成十几页碎片，逐页量墨迹就只剩一条内容。只在「完全没配过」时补——
+    已有 pageSetup（显式纸张/缩放）或有手动分页符的表格原样不动。
+    """
+    try:
+        with zipfile.ZipFile(src) as zin:
+            patched: dict[str, bytes] = {}
+            for item in zin.infolist():
+                if not _SHEET_XML_RE.match(item.filename):
+                    continue
+                xml = zin.read(item.filename).decode("utf-8")
+                if 'fitToPage="1"' in xml or "<brk " in xml or "<pageSetup" in xml:
+                    continue
+                new = re.sub(r"<sheetPr\s*/>",
+                             '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>',
+                             xml, count=1)
+                if new == xml:
+                    new = re.sub(r"(<sheetPr[^>]*>)",
+                                 r'\1<pageSetUpPr fitToPage="1"/>', xml, count=1)
+                if new == xml:
+                    new = re.sub(r"(<worksheet[^>]*>)",
+                                 r'\1<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>',
+                                 xml, count=1)
+                if "<pageMargins" in new:
+                    new = re.sub(r"(<pageMargins[^>]*/>)",
+                                 r"\1" + _FIT_PAGE_SETUP, new, count=1)
+                else:
+                    new = new.replace("</worksheet>",
+                                      _FIT_PAGE_SETUP + "</worksheet>", 1)
+                patched[item.filename] = new.encode("utf-8")
+        if not patched:
+            return src
+        out = Path(tempfile.mkdtemp(prefix="label_fit_")) / src.name
+        with zipfile.ZipFile(src) as zin, \
+                zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                zout.writestr(item, patched.get(item.filename)
+                              or zin.read(item.filename))
+        return out
+    except Exception:
+        return src      # 加密/损坏的表格：不阻断，交给 WPS 自己报错
+
+
 def convert_to_pdf(src: Path, dst: Path | None = None, timeout: int = 300) -> Path:
     """把 Word / Excel（表格）/ WPS 文档转成 PDF。src 已是 PDF 时原样返回。
 
@@ -94,6 +146,9 @@ def convert_to_pdf(src: Path, dst: Path | None = None, timeout: int = 300) -> Pa
     if sub is None:
         raise ValueError(f"不支持的输入格式：{src.suffix}"
                          f"（支持 pdf、Word/WPS 文档、Excel/ET 表格）")
+
+    if suffix in SHEET_SUFFIXES:
+        src = _fit_sheet_to_page(src)   # 表格没配页面布局时，强制缩放到一页
 
     cli = find_wps_cli()
     if cli is None:
