@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# 打包产物（exe 走 GitHub Releases，不进 Git 历史）
+dist/
+build_tmp/
+*.spec
+*.exe
+build_ver.txt
+
+# 本地手工备份
+_work/
+
+# 系统垃圾
+Thumbs.db
+.DS_Store
