@@ -940,7 +940,11 @@ class App:
             idx = min(self.preview_index, len(self.files) - 1)
             src = self.files[idx]
             self.log(f"预览（第 {idx + 1} 个文件）：{src.name}")
-            pdf = src if src.suffix.lower() == ".pdf" else convert_to_pdf(src)
+            note: list[str] = []
+            pdf = (src if src.suffix.lower() == ".pdf"
+                   else convert_to_pdf(src, note=note))
+            for msg in note:
+                self.log(f"  {msg}")
             total = self._page_total(pdf)
             page_no = self._first_page_of(pdf, params.get("pages", ""))
 

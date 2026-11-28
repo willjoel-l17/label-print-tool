@@ -132,12 +132,192 @@ def _fit_sheet_to_page(src: Path) -> Path:
         return src      # 加密/损坏的表格：不阻断，交给 WPS 自己报错
 
 
-def convert_to_pdf(src: Path, dst: Path | None = None, timeout: int = 300) -> Path:
+def _sheet_vlines(page) -> list[float]:
+    """收集页面里的竖框线 x 坐标（pt）。"""
+    out = []
+    for path in page.get_drawings():
+        for item in path["items"]:
+            if item[0] == "re":
+                r = item[1]
+                if r.width < 1.2 * MM and r.height > 2 * MM:
+                    out.append((r.x0 + r.x1) / 2)
+            elif item[0] == "l":
+                a, b = item[1], item[2]
+                if abs(a.x - b.x) < 0.8 and abs(a.y - b.y) > 2 * MM:
+                    out.append((a.x + b.x) / 2)
+    return sorted({round(x, 2) for x in out})
+
+
+def _text_overflows(page) -> list[dict]:
+    """找出压在竖框线上的文字——说明列宽不够，文字已溢出单元格边界。
+
+    返回 [{text, over_mm, cell_mm}]；over_mm 是越过框线的距离。
+    """
+    walls = _sheet_vlines(page)
+    if len(walls) < 2:
+        return []
+    hits: list[dict] = []
+    for blk in page.get_text("dict")["blocks"]:
+        if blk["type"] != 0:
+            continue
+        for line in blk["lines"]:
+            for sp in line["spans"]:
+                text = sp["text"].strip()
+                if not text:
+                    continue
+                x0, y0, x1, y1 = sp["bbox"]
+                crossed = [w for w in walls if x0 + 0.2 * MM < w < x1 - 0.2 * MM]
+                if not crossed:
+                    continue
+                left = next((w for w in walls if w >= x0 - 0.1), x0)
+                right = next((w for w in walls if w >= x1 - 0.1), x1)
+                if right - left <= MM:
+                    continue
+                over = max(min(w - x0, x1 - w) for w in crossed)
+                hits.append({"text": text, "over_mm": round(over / MM, 2),
+                             "cell_mm": round((right - left) / MM, 2)})
+    return hits
+
+
+def _split_col_tag(tag: str, col: int, new_width: float) -> str:
+    """把 <col min max> 拆成只把 col 这一列改成 new_width 的若干标签。"""
+    mn = int(re.search(r'min="(\d+)"', tag).group(1))
+    mx = int(re.search(r'max="(\d+)"', tag).group(1))
+    if mn == mx == col:
+        return re.sub(r'width="[\d.]+"', f'width="{new_width}"', tag, count=1)
+    rest = re.sub(r'(min|max)="\d+"', "", tag)
+    rest = re.sub(r'width="[\d.]+"', f'width="{new_width}"', rest, count=1)
+    rest = rest.replace("<col", "<col", 1)
+    parts = []
+    if mn <= col - 1:
+        parts.append(tag.replace(f'min="{mn}"', f'min="{mn}"')
+                     .replace(f'max="{mx}"', f'max="{col - 1}"'))
+    parts.append(rest.replace("<col", f'<col min="{col}" max="{col}"', 1))
+    if col + 1 <= mx:
+        parts.append(tag.replace(f'min="{mn}"', f'min="{col + 1}"'))
+    return "".join(parts)
+
+
+def _widen_columns(src: Path, hits: list[dict], pad_mm: float = 3.0) -> tuple[Path, list[str]] | None:
+    """按溢出量加宽对应列，返回 (临时副本, 改动说明)；无可改时返回 None。
+
+    文字 -> 单元格 -> 列，全部在本地完成；合并单元格跳过（加宽单列没意义）。
+    """
+    try:
+        with zipfile.ZipFile(src) as zin:
+            raw = {n: zin.read(n) for n in zin.namelist()}
+        sheets = {n: raw[n].decode("utf-8", "replace")
+                  for n in raw if _SHEET_XML_RE.match(n)}
+        if not sheets:
+            return None
+        ss = raw.get("xl/sharedStrings.xml", b"").decode("utf-8", "replace")
+        strings = ["".join(re.findall(r"<t[^>]*>([^<]*)</t>", s))
+                   for s in re.findall(r"<si>(.*?)</si>", ss, re.S)]
+
+        changed: dict[str, str] = {}
+        notes: list[str] = []
+        for name, xml in sheets.items():
+            cell_text: dict[str, str] = {}
+            for row in re.findall(r"<row[^>]*>.*?</row>", xml, re.S):
+                for ref, attrs, v in re.findall(
+                        r'<c r="([A-Z]+\d+)"([^>]*)>(?:<v>([^<]*)</v>)?', row):
+                    if 't="s"' in attrs and v is not None:
+                        cell_text[ref] = strings[int(v)]
+                    elif v is not None:
+                        cell_text[ref] = v
+            if not cell_text:
+                continue
+            merged_spans = [(m[0], int(m[1]), m[2], int(m[3]))
+                            for m in re.findall(
+                                r'<mergeCell ref="([A-Z]+)(\d+):([A-Z]+)(\d+)"', xml)]
+
+            def in_merge(ref: str) -> bool:
+                m = re.match(r"([A-Z]+)(\d+)", ref)
+                if not m:
+                    return False
+                c = ord(m.group(1)) - 64
+                r = int(m.group(2))
+                for c1, r1, c2, r2 in merged_spans:
+                    if ord(c1) - 64 <= c <= ord(c2) - 64 and r1 <= r <= r2:
+                        return True
+                return False
+
+            need: dict[int, float] = {}
+            for h in hits:
+                ref = next((r for r, t in cell_text.items() if t == h["text"]), None)
+                if not ref or in_merge(ref):
+                    continue
+                col_letters = re.match(r"[A-Z]+", ref).group(0)
+                col = 0
+                for ch in col_letters:
+                    col = col * 26 + (ord(ch) - 64)
+                add_mm = h["over_mm"] * 2 + pad_mm
+                need[col] = max(need.get(col, 0.0), add_mm / max(h["cell_mm"], 1))
+            if not need:
+                continue
+
+            cols_m = re.search(r"<cols>.*?</cols>", xml, re.S)
+            if cols_m:
+                block = cols_m.group(0)
+                new_block = block
+                for col, ratio in need.items():
+                    for tag in re.findall(r"<col[^>]*/>", block):
+                        mn = int(re.search(r'min="(\d+)"', tag).group(1))
+                        mx = int(re.search(r'max="(\d+)"', tag).group(1))
+                        if not (mn <= col <= mx):
+                            continue
+                        w = float(re.search(r'width="([\d.]+)"', tag).group(1))
+                        new_w = round(w * (1 + ratio), 2)
+                        new_block = new_block.replace(
+                            tag, _split_col_tag(tag, col, new_w), 1)
+                        notes.append(f"{chr(64 + col) if col < 27 else col} 列 "
+                                     f"宽度 {w:g}→{new_w:g}")
+                if new_block != block:
+                    xml = xml.replace(block, new_block, 1)
+            else:
+                add = "".join(
+                    f'<col min="{c}" max="{c}" width="{round(9 * (1 + r), 2)}" '
+                    f'customWidth="1"/>' for c, r in need.items())
+                xml = re.sub(r"(<sheetData)", "<cols>" + add + "</cols>\\1",
+                             xml, count=1)
+                notes += [f"{c} 列加宽" for c in need]
+            changed[name] = xml
+
+        if not changed:
+            return None
+        out = Path(tempfile.mkdtemp(prefix="label_widen_")) / src.name
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+            for n, data in raw.items():
+                zout.writestr(n, changed.get(n, data).encode("utf-8")
+                              if n in changed else data)
+        return out, notes
+    except Exception:
+        return None
+
+
+def _run_wps(cli: Path, sub: str, src: Path, dst: Path, timeout: int) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [str(cli), sub, str(src), "-o", str(dst), "--json"]
+    proc = subprocess.run(
+        cmd, cwd=str(cli.parent), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout,
+    )
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0 or not dst.exists():
+        raise RuntimeError(f"WPS 转换失败（exit {proc.returncode}）：{out.strip()[:400]}")
+    return dst
+
+
+def convert_to_pdf(src: Path, dst: Path | None = None, timeout: int = 300,
+                   note: list[str] | None = None) -> Path:
     """把 Word / Excel（表格）/ WPS 文档转成 PDF。src 已是 PDF 时原样返回。
 
     按扩展名选 WPS CLI 子命令：文档 -> word2pdf，表格 -> excel2pdf。
     dst 交给调用方指定（建议指向临时目录）——WPS CLI 遇到重名会自行改名，
     直接写用户目录容易留一堆 "(1)" 垃圾。
+
+    表格还会做两件事：补「缩放到一页」（没配页面布局时），以及转换后
+    实测文字是否压到框线——压到了就回到 xlsx 加宽对应列再转一遍。
     """
     suffix = src.suffix.lower()
     if suffix == ".pdf":
@@ -155,16 +335,35 @@ def convert_to_pdf(src: Path, dst: Path | None = None, timeout: int = 300) -> Pa
         raise RuntimeError("没找到 WPS 的 kwpsconvert.exe，请确认已安装 WPS Office")
 
     dst = dst or Path(tempfile.mkdtemp(prefix="label_")) / f"{src.stem}.pdf"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [str(cli), sub, str(src), "-o", str(dst), "--json"]
-    proc = subprocess.run(
-        cmd, cwd=str(cli.parent), capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=timeout,
-    )
-    out = (proc.stdout or "") + (proc.stderr or "")
-    if proc.returncode != 0 or not dst.exists():
-        raise RuntimeError(f"WPS 转换失败（exit {proc.returncode}）：{out.strip()[:400]}")
-    return dst
+    pdf = _run_wps(cli, sub, src, dst, timeout)
+
+    if suffix in SHEET_SUFFIXES:
+        for rnd in range(2):                     # 最多修正两轮
+            try:
+                doc = pymupdf.open(str(pdf))
+                hits: list[dict] = []
+                seen: set[str] = set()
+                for page in doc:
+                    for h in _text_overflows(page):
+                        if h["text"] not in seen:
+                            seen.add(h["text"])
+                            hits.append(h)
+                doc.close()
+            except Exception:
+                break
+            if not hits:
+                break
+            got = _widen_columns(src, hits)
+            if got is None:
+                if note is not None:
+                    note.append(f"有 {len(hits)} 处文字贴边，但没匹配到可调整的列")
+                break
+            src, notes = got
+            pdf = _run_wps(cli, "excel2pdf", src,
+                           dst.with_name(f"{dst.stem}_w{rnd + 2}.pdf"), timeout)
+            if note is not None:
+                note.append(f"列宽不够，已自动加宽（{'；'.join(notes)}）")
+    return pdf
 
 
 # --------------------------------------------------------------------------- #
@@ -789,7 +988,10 @@ def run_one(
         pdf = src
     else:
         work = Path(tempfile.mkdtemp(prefix="label_print_"))
-        pdf = convert_to_pdf(src, work / f"{src.stem}.pdf")
+        note: list[str] = []
+        pdf = convert_to_pdf(src, work / f"{src.stem}.pdf", note=note)
+        for msg in note:
+            log(f"      {msg}")
         if keep_pdf:
             kept = unique_path(src.with_suffix(".pdf"))
             shutil.copy2(pdf, kept)
